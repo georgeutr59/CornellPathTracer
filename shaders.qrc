@@ -1,0 +1,7 @@
+<RCC>
+    <qresource prefix="/shaders">
+        <file alias="pathtracer.comp">shaders/pathtracer.comp</file>
+        <file alias="display.vert">shaders/display.vert</file>
+        <file alias="display.frag">shaders/display.frag</file>
+    </qresource>
+</RCC>
