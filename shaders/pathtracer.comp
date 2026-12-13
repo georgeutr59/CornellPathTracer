@@ -1,0 +1,496 @@
+#version 430
+
+// 01. ЗАПУСК НА GPU И ПАРАМЕТРЫ СЦЕНЫ
+// Один вызов шейдера считает один пиксель. В рабочей группе 8 × 8 вызовов.
+// Разбиваем картинку на группы, чтобы GPU мог считать много пикселей параллельно.
+layout(local_size_x = 8, local_size_y = 8) in;
+// Текстура накопления: RGB — сумма линейных вкладов, A — число сэмплов.
+// Храним сумму в float, чтобы не терять малые вклады при накоплении ярких и тёмных сэмплов.
+layout(rgba32f, binding = 0) uniform image2D accumulationImage;
+// Текстура для вывода: сюда записываем средний цвет после тонального преобразования.
+// Отдельный буфер позволяет выводить 8-битный цвет и продолжать расчёт с точными линейными значениями.
+layout(rgba8, binding = 1) writeonly uniform image2D outputImage;
+
+// Размер картинки, число новых сэмплов и номер первого сэмпла этой пачки.
+// Размер приходит из программы, чтобы расчёт охватывал ровно текущую текстуру.
+uniform ivec2 renderSize;
+// Размер пачки управляет объёмом работы GPU за один запуск.
+uniform int samplesThisBatch;
+// Продолжаем нумерацию между запусками, чтобы не повторять те же случайные пути.
+uniform int sampleBase;
+// При изменении сцены старые сэмплы нужно отбросить.
+// После изменения сцены старое среднее описывает другую картинку, поэтому начинаем накопление с нуля.
+uniform bool resetAccumulation;
+// Режим проекции: 1 — ортография, остальные значения — перспектива.
+// Выбор проекции определяет, какие параметры первичного луча меняются от пикселя к пикселю.
+uniform int projectionMode;
+uniform vec3 cameraPosition;
+uniform float lightIntensity;
+// Три объекта и светящаяся сфера. sphereData: xyz — центр, w — радиус.
+// Центр и радиус позволяют вычислять пересечения аналитически по уравнению сферы.
+uniform vec4 sphereData[4];
+// Цвет задаёт ослабление каналов при взаимодействии и яркость светящейся сферы.
+uniform vec4 sphereColor[4];
+// x — стеклянность, y — матовость, z — признак светящейся сферы.
+uniform vec4 sphereParams[4];
+
+const float PI = 3.14159265359;
+// Малое смещение от поверхности и минимальное расстояние до пересечения.
+// Вычисления с плавающей точкой могут поместить новый луч прямо на старую поверхность. Малое смещение мешает ему сразу попасть в неё снова.
+const float EPSILON = 0.0001;
+// Сколько взаимодействий с поверхностями проверяем на одном пути.
+// Ограничиваем время расчёта одного сэмпла. Пути, требующие большего числа взаимодействий, обрезаются.
+const int MAX_BOUNCES = 7;
+
+// Размер блока, доля ширины шва и цвет шва.
+const float BLOCK_SIZE = 0.5;
+const float MORTAR_FRACTION = 0.06;
+const vec3 MORTAR_COLOR = vec3(0.04, 0.04, 0.05);
+
+// 02. ЛУЧ И ДАННЫЕ О ПОПАДАНИИ
+// Луч задаётся точкой старта и единичным направлением. Точка на луче: origin + t * direction.
+struct Ray
+{
+    vec3 origin;
+    vec3 direction;
+};
+
+// Ближайшее найденное пересечение: положение, нормаль, свойства материала и признаки попадания.
+struct Hit
+{
+    float distance;
+    vec3 position;
+    vec3 normal;
+    vec3 color;
+    float glassness;
+    float mattiness;
+    bool frontFace;
+    bool emitter;
+    bool valid;
+};
+
+// 03. ПСЕВДОСЛУЧАЙНЫЕ ЧИСЛА
+// inout позволяет обновить состояние генератора для следующего вызова.
+uint nextRandom(inout uint state)
+{
+    // Обновляем состояние, чтобы последовательные запросы давали разные числа. Перемешивание битов подготавливает значение для выборки.
+    uint oldState = state;
+    state = oldState * 747796405u + 2891336453u;
+    uint word = ((oldState >> ((oldState >> 28u) + 4u)) ^ oldState) * 277803737u;
+    return (word >> 22u) ^ word;
+}
+
+// Берём 24 бита и переводим их в число от 0 включительно до 1 исключительно.
+float randomFloat(inout uint state)
+{
+    // Переводим целое число в диапазон [0, 1), чтобы сравнивать его с вероятностями и использовать для смещения в пикселе.
+    return float(nextRandom(state) & 0x00ffffffu) / 16777216.0;
+}
+
+// 04. ПЕРЕСЕЧЕНИЕ ЛУЧА СО СФЕРОЙ
+// Сохраняем расстояние, точку попадания, нормаль и свойства объекта.
+void recordHit(Ray ray, float distance, vec3 outwardNormal,
+               vec3 color, float glassness, float mattiness,
+               bool emitter, inout Hit hit)
+{
+    hit.distance = distance;
+    // Трёхмерная точка понадобится для старта следующего луча и для измерения расстояния до лампы.
+    hit.position = ray.origin + ray.direction * distance;
+    // Сохраняем сторону попадания для преломления. Нормаль разворачиваем против входящего луча.
+    // Признак входа нужен для выбора отношения показателей преломления. Единая ориентация нормали упрощает расчёт углов.
+    hit.frontFace = dot(ray.direction, outwardNormal) < 0.0;
+    hit.normal = hit.frontFace ? outwardNormal : -outwardNormal;
+    hit.color = color;
+    hit.glassness = glassness;
+    hit.mattiness = mattiness;
+    hit.emitter = emitter;
+    // Помечаем, что геометрические проверки нашли подходящее пересечение.
+    hit.valid = true;
+}
+
+// Решаем квадратное уравнение, полученное подстановкой луча в уравнение сферы.
+void checkSphere(Ray ray, int index, bool ignoreEmitter, inout Hit hit)
+{
+    bool emitter = sphereParams[index].z > 0.5;
+    // При проверке тени пропускаем сферу, обозначающую сам источник.
+    if (ignoreEmitter && emitter)
+        return;
+
+    // Переходим к координатам относительно центра сферы, чтобы уравнение пересечения свелось к квадратному.
+    vec3 offset = ray.origin - sphereData[index].xyz;
+    float halfB = dot(offset, ray.direction);
+    float c = dot(offset, offset) - sphereData[index].w * sphereData[index].w;
+    // Для единичного направления A = 1. Здесь дискриминант, делённый на 4.
+    float discriminant = halfB * halfB - c;
+    // Отрицательный дискриминант означает, что луч проходит мимо сферы.
+    if (discriminant < 0.0)
+        return;
+
+    // Сначала пробуем ближний корень. Изнутри сферы дальний корень даёт выход.
+    float root = sqrt(discriminant);
+    float distance = -halfB - root;
+    // Если ближняя точка позади начала луча или слишком близко, проверяем дальнюю. Это нужно и для выхода луча из стекла.
+    if (distance < EPSILON)
+        distance = -halfB + root;
+    // Пропускаем попадание слишком близко к началу луча или дальше уже найденного.
+    if (distance < EPSILON || distance >= hit.distance)
+        return;
+
+    vec3 position = ray.origin + ray.direction * distance;
+    // Радиальное направление даёт нормаль сферы для отражения, преломления и расчёта освещения.
+    vec3 normal = (position - sphereData[index].xyz) / sphereData[index].w;
+    recordHit(ray, distance, normal, sphereColor[index].rgb,
+              sphereParams[index].x, sphereParams[index].y, emitter, hit);
+}
+
+// 05. ТЕКСТУРА СТЕН И ПЕРЕСЕЧЕНИЕ СО СЦЕНОЙ
+// Хеш даёт повторяемый рисунок для заданных координат клетки и типа блока.
+uint blockHash(ivec2 cell, int wallId)
+{
+    uint value = uint(cell.x) * 1973u + uint(cell.y) * 9277u
+               + uint(wallId) * 26699u + 1u;
+    value ^= value >> 16u;
+    value *= 2246822519u;
+    value ^= value >> 13u;
+    value *= 3266489917u;
+    return value ^ (value >> 16u);
+}
+
+// Блок разбит на 16 × 16 клеток. Хеш задаёт оттенок каждой клетки.
+vec3 minecraftTextureColor(vec2 local, int blockId)
+{
+    ivec2 pixel = ivec2(floor(local * 16.0));
+    // Одинаковой клетке даём стабильный оттенок, чтобы текстура не мерцала при накоплении сэмплов.
+    uint hash = blockHash(pixel, blockId);
+    // Берём две группы битов одного хеша для оттенка и для ярких или тёмных вкраплений.
+    float r1 = float(hash & 255u) / 255.0;
+    float r2 = float((hash >> 8u) & 255u) / 255.0;
+
+    // Палитра позволяет одним алгоритмом рисовать несколько типов блоков.
+    vec3 base;
+    if (blockId == 0)          // земля
+        base = vec3(0.53, 0.37, 0.22);
+    else if (blockId == 1)     // камень
+        base = vec3(0.50, 0.50, 0.52);
+    else if (blockId == 2)     // золото
+        base = vec3(0.88, 0.68, 0.10);
+    else if (blockId == 3)     // алмаз
+        base = vec3(0.24, 0.76, 0.79);
+    else                       // изумруд
+        base = vec3(0.12, 0.62, 0.34);
+
+    // Отклоняем яркость от базового цвета и добавляем отдельные вкрапления.
+    float variation = (r1 - 0.5) * 0.45;
+    vec3 color = base * (1.0 + variation);
+
+    if (blockId == 0) {
+        if (r2 > 0.78) color *= 0.72;
+    } else if (blockId == 2) {
+        if (r2 > 0.70) color *= 1.22;
+    } else if (blockId == 3 || blockId == 4) {
+        if (r2 > 0.66) color *= 1.18;
+    } else {
+        if (r2 > 0.82) color *= 0.82;
+    }
+
+    // Затемняем крайние клетки, чтобы читались границы блока.
+    if (pixel.x == 0 || pixel.y == 0 || pixel.x == 15 || pixel.y == 15)
+        color *= 0.72;
+
+    return color;
+}
+
+// Находим пересечение с плоскостью и проверяем, что точка внутри прямоугольной стены.
+void checkWall(Ray ray, int axis, float coordinate, vec4 bounds,
+               vec3 outwardNormal, int blockId, inout Hit hit)
+{
+    // axis выбирает фиксированную координату плоскости. Малый direction означает почти параллельный луч.
+    float direction = ray.direction[axis];
+    // Пропускаем почти параллельные лучи, чтобы не делить на значение около нуля.
+    if (abs(direction) < 1e-8)
+        return;
+
+    // Ищем параметр, при котором координата луча совпадает с фиксированной координатой стены.
+    float distance = (coordinate - ray.origin[axis]) / direction;
+    // Пропускаем попадание слишком близко к началу луча или дальше уже найденного.
+    if (distance < EPSILON || distance >= hit.distance)
+        return;
+
+    vec3 position = ray.origin + ray.direction * distance;
+    // Выбираем две координаты вдоль стены и проверяем её границы.
+    float u = axis == 0 ? position.y : position.x;
+    float v = axis == 2 ? position.y : position.z;
+    // Отбрасываем пересечение с бесконечной плоскостью, если оно не лежит внутри прямоугольника комнаты.
+    if (u < bounds.x || u > bounds.y || v < bounds.z || v > bounds.w)
+        return;
+
+    // Оставляем дробную часть, чтобы получить координаты внутри повторяющегося блока.
+    // Дробная часть повторяет рисунок через каждый BLOCK_SIZE без хранения текстуры на всю стену.
+    vec2 local = fract(vec2(u, v) / BLOCK_SIZE);
+
+    vec3 color;
+    // В пограничной полосе выводим цвет шва, чтобы визуально отделить соседние блоки.
+    if (local.x < MORTAR_FRACTION || local.x > 1.0 - MORTAR_FRACTION
+        || local.y < MORTAR_FRACTION || local.y > 1.0 - MORTAR_FRACTION)
+        color = MORTAR_COLOR;
+    else
+        color = minecraftTextureColor(local, blockId);
+
+    // У стены стеклянность 0 и матовость 1. Источником она не является.
+    recordHit(ray, distance, outwardNormal, color, 0.0, 1.0, false, hit);
+}
+
+// Проверяем все сферы и пять стен. Каждая удачная проверка уменьшает hit.distance.
+bool intersectScene(Ray ray, float maxDistance, bool ignoreEmitter, out Hit hit)
+{
+    // Задаём верхнюю границу поиска. Для теневого луча это отсеивает объекты за лампой.
+    hit.distance = maxDistance;
+    hit.valid = false;
+
+    // Проверяем все объекты, чтобы сохранить ближайшую видимую поверхность независимо от порядка обхода.
+    for (int i = 0; i < 4; ++i)
+        checkSphere(ray, i, ignoreEmitter, hit);
+
+    // Ниже по порядку: пол, потолок, задняя, левая и правая стены.
+    vec4 roomBounds = vec4(-2.5, 2.5, 0.0, 5.0);
+    checkWall(ray, 1, 0.0, roomBounds, vec3(0, 1, 0),
+              0, hit);
+    checkWall(ray, 1, 5.0, roomBounds, vec3(0, -1, 0),
+              1, hit);
+    checkWall(ray, 2, 5.0, roomBounds, vec3(0, 0, -1),
+              2, hit);
+    checkWall(ray, 0, -2.5, vec4(0.0, 5.0, 0.0, 5.0), vec3(1, 0, 0),
+              3, hit);
+    checkWall(ray, 0, 2.5, vec4(0.0, 5.0, 0.0, 5.0), vec3(-1, 0, 0),
+              4, hit);
+    return hit.valid;
+}
+
+// 06. МАТОВОЕ РАССЕЯНИЕ
+// Выбираем случайное направление следующего матового луча. Чем ближе оно к нормали, тем чаще выпадает.
+vec3 cosineDirection(vec3 normal, inout uint state)
+{
+    // Случайный угол распределяет лучи вокруг нормали без предпочтения по азимуту.
+    float angle = 2.0 * PI * randomFloat(state);
+    // sqrt делает выборку по площади диска равномерной. Затем поднимаем точку в полусферу.
+    // Площадь диска растёт как квадрат радиуса. Корень даёт равномерную выборку на диске, которая при проекции даёт косинусную выборку в полусфере.
+    float radius = sqrt(randomFloat(state));
+    // Строим две оси вдоль поверхности. Вспомогательная ось выбрана так, чтобы не совпасть с нормалью.
+    // Строим базис поверхности, чтобы перенести локальное случайное направление в координаты сцены.
+    vec3 helper = abs(normal.z) < 0.999 ? vec3(0, 0, 1) : vec3(0, 1, 0);
+    vec3 tangent = normalize(cross(helper, normal));
+    vec3 bitangent = cross(normal, tangent);
+    // Компонента вдоль нормали направляет луч над поверхностью. Единичная длина нужна формулам пересечения.
+    return normalize(tangent * (radius * cos(angle))
+                   + bitangent * (radius * sin(angle))
+                   + normal * sqrt(1.0 - radius * radius));
+}
+
+// 07. ПРЯМОЕ ОСВЕЩЕНИЕ И ТЕНИ
+// Теневой луч проверяет только отрезок от точки попадания до лампы.
+bool blockedFromLight(vec3 point, vec3 lightPosition)
+{
+    vec3 toLight = lightPosition - point;
+    float distance = length(toLight);
+    Ray shadowRay;
+    // Нормируем направление, чтобы предел поиска пересечения задавался расстоянием до лампы.
+    shadowRay.direction = normalize(toLight);
+    // Сдвигаем начало вдоль луча, чтобы не пересечь ту же поверхность из-за округления.
+    shadowRay.origin = point + shadowRay.direction * EPSILON;
+    Hit shadowHit;
+    // Предел чуть короче дистанции до лампы, а флаг true исключает светящуюся сферу из преград.
+    return intersectScene(shadowRay, distance - 2.0 * EPSILON, true, shadowHit);
+}
+
+// Вклад точечного источника: цвет поверхности × интенсивность × cos(угол) / (π × расстояние²).
+vec3 directLight(Hit hit)
+{
+    vec3 lightPosition = vec3(0, 4.65, 2.5);
+    vec3 toLight = lightPosition - hit.position;
+    // Точечный источник даёт меньшую освещённость вдали. Для закона обратных квадратов сразу считаем r².
+    float distanceSquared = dot(toLight, toLight);
+    vec3 lightDirection = normalize(toLight);
+    // Этот косинус относится к направлению на лампу. Прямо над поверхностью он равен 1, при скользящем свете близок к 0.
+    float cosine = max(0.0, dot(hit.normal, lightDirection));
+    // Для задней стороны поверхности или при наличии преграды прямой вклад равен нулю.
+    if (cosine == 0.0 || blockedFromLight(hit.position, lightPosition))
+        return vec3(0);
+
+    // Цвет и деление на π задают ламбертовское отражение. Умножаем его на свет, дошедший до поверхности.
+    return hit.color * (lightIntensity * cosine / (PI * distanceSquared));
+}
+
+// 08. ТРАССИРОВКА ОДНОГО ПУТИ
+// radiance — уже собранный свет. throughput — RGB-вес, с которым прибавится свет дальше по пути.
+vec3 tracePath(Ray ray, inout uint state)
+{
+    // Начинаем без собранного света. Вес пути равен 1, пока луч не встретил материал, который меняет его вклад.
+    vec3 radiance = vec3(0);
+    vec3 throughput = vec3(1);
+
+    for (int bounce = 0; bounce < MAX_BOUNCES; ++bounce) {
+        Hit hit;
+        // Если луч вышел из сцены, добавлять дальше нечего. Уже собранный свет сохраняется.
+        if (!intersectScene(ray, 1e30, false, hit))
+            break;
+
+        // Если луч попал в светящуюся сферу, добавляем её вклад и завершаем путь.
+        if (hit.emitter) {
+            // Умножаем свет источника на накопленный вес, чтобы учесть цвет поверхностей на пути к камере.
+            radiance += throughput * hit.color;
+            break;
+        }
+
+        // Матовость и стеклянность — веса двух способов продолжить путь.
+        // Ограничиваем веса диапазоном [0, 1], поскольку дальше используем их как вероятности.
+        float diffuseWeight = clamp(hit.mattiness, 0.0, 1.0);
+        float glassWeight = clamp(hit.glassness, 0.0, 1.0);
+        float totalWeight = diffuseWeight + glassWeight;
+        // Если сумма выше 100%, сохраняем пропорцию и приводим сумму к 100%.
+        // Если веса вышли за единицу, нормировка сохраняет их соотношение и не оставляет отрицательной вероятности зеркалу.
+        if (totalWeight > 1.0) {
+            diffuseWeight /= totalWeight;
+            glassWeight /= totalWeight;
+        }
+
+        // Прямой свет считаем для диффузной доли поверхности независимо от того, куда пойдёт следующий луч.
+        // Точечную лампу проверяем отдельным лучом. Иначе случайное рассеяние практически никогда не попадёт точно в её координаты.
+        radiance += throughput * directLight(hit) * diffuseWeight;
+        // Случайное число выбирает ветку по весам. Например, 30% матовости и 20% стеклянности оставляют 50% зеркалу.
+        // Одно случайное число указывает, в какой промежуток вероятности попали. Так продолжаем один путь на сэмпл.
+        float choice = randomFloat(state);
+        // МАТОВАЯ ВЕТКА. Ламберт + косинусная выборка. Для продолжения в весе остаётся цвет материала.
+        if (choice < diffuseWeight) {
+            // В ламбертовской ветке множитель cos(угла)/π сокращается с плотностью косинусной выборки. В весе остаётся цвет поверхности.
+            throughput *= hit.color;
+            ray.direction = cosineDirection(hit.normal, state);
+            // Смещаем старт нового луча на сторону отражения и возвращаемся к поиску ближайшей поверхности.
+            ray.origin = hit.position + hit.normal * EPSILON;
+            continue;
+        }
+
+        // СТЕКЛЯННАЯ ВЕТКА. eta = показатель первой среды / показатель второй.
+        // При входе в стекло eta = 1/1.5, при выходе обратно в воздух eta = 1.5.
+        if (choice < diffuseWeight + glassWeight) {
+            // Показатели среды до и после границы меняются местами при выходе из стекла.
+            float eta = hit.frontFace ? (1.0 / 1.5) : 1.5;
+            // Косинус нужен для Френеля, синус — для проверки полного внутреннего отражения. Ограничения защищают корень от погрешностей.
+            float cosine = min(dot(-ray.direction, hit.normal), 1.0);
+            float sine = sqrt(max(0.0, 1.0 - cosine * cosine));
+            // Приближение Шлика: r0 — отражение при нормальном падении, fresnel — при текущем угле.
+            float r0Base = (1.0 - 1.5) / (1.0 + 1.5);
+            // На границе воздуха и стекла при нормальном падении получается примерно 0,04. Это базовая вероятность отражения.
+            float r0 = r0Base * r0Base;
+            // При скользящем падении отражение усиливается. Степень 5 приближённо описывает эту зависимость по Шлику.
+            float fresnel = r0 + (1.0 - r0) * pow(1.0 - cosine, 5.0);
+            // По закону Снеллиуса sin угла преломления = eta * sine. Если он больше 1, луч полностью отражается.
+            // Если по Снеллиусу требуемый синус больше единицы, преломлённого направления нет и луч должен отразиться.
+            bool totalReflection = eta * sine > 1.0;
+
+            // Вероятность отражения равна fresnel. При полном внутреннем отражении выбор однозначен.
+            if (totalReflection || randomFloat(state) < fresnel) {
+                ray.direction = normalize(reflect(ray.direction, hit.normal));
+                ray.origin = hit.position + hit.normal * EPSILON;
+            } else {
+                // Прошедший луч окрашивается цветом стекла. Точку старта переносим за границу среды.
+                throughput *= hit.color;
+                // Уходим на другую сторону границы. Поэтому старт смещаем против ориентированной нормали.
+                ray.direction = normalize(refract(ray.direction, hit.normal, eta));
+                ray.origin = hit.position - hit.normal * EPSILON;
+            }
+            continue;
+        }
+
+        // ЗЕРКАЛЬНАЯ ВЕТКА. Ей достаётся остаток вероятности. Направление задаёт закон отражения.
+        {
+            throughput *= hit.color;
+            ray.direction = normalize(reflect(ray.direction, hit.normal));
+            // Смещаем старт нового луча на сторону отражения и возвращаемся к поиску ближайшей поверхности.
+            ray.origin = hit.position + hit.normal * EPSILON;
+            continue;
+        }
+    }
+
+    // Возвращаем вклад одного полного пути. Усреднение многих таких вкладов выполняется в main.
+    return radiance;
+}
+
+// 09. ПРЕОБРАЗОВАНИЕ ДЛЯ ЭКРАНА
+// Сжимаем яркости по x/(1+x), затем применяем гамму 1/2.2 для вывода.
+float displayChannel(float value)
+{
+    // Сжимаем диапазон линейных яркостей, чтобы яркие значения помещались в диапазон изображения для экрана.
+    float mapped = max(value, 0.0) / (1.0 + max(value, 0.0));
+    // Степень 1/2.2 приближённо переводит линейный цвет в гамма-кодированный цвет для вывода.
+    return pow(mapped, 1.0 / 2.2);
+}
+
+// 10. РАСЧЁТ ОДНОГО ПИКСЕЛЯ
+// Получаем координаты пикселя из глобального номера вызова GPU. Лишние вызовы по краям пропускаем.
+void main()
+{
+    ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
+    // GPU запускается целыми группами 8 × 8, поэтому крайняя группа может содержать вызовы за пределами текстуры.
+    if (pixel.x >= renderSize.x || pixel.y >= renderSize.y)
+        return;
+
+    // Строим три оси камеры. Поле зрения 35° используется для перспективы, orthoHeight — для ортографии.
+    vec3 target = vec3(0, 2.25, 2.5);
+    vec3 forward = normalize(target - cameraPosition);
+    // Оси камеры нужны, чтобы смещать лучи вправо и вверх относительно направления взгляда.
+    vec3 right = normalize(cross(vec3(0, 1, 0), forward));
+    vec3 up = normalize(cross(forward, right));
+    // Учитываем форму кадра, чтобы сферу не растягивало на широком или узком изображении.
+    float aspect = float(renderSize.x) / float(renderSize.y);
+    // Тангенс половины угла обзора задаёт вертикальный масштаб направлений в перспективе.
+    float halfFov = tan(radians(35.0) * 0.5);
+    float orthoHeight = 5.4;
+    // Обнуляем накопление или читаем сумму вкладов и счётчик с предыдущего прохода.
+    // Читаем старую сумму и число сэмплов вместе, чтобы верно объединять пачки любого размера.
+    vec4 previous = resetAccumulation
+            ? vec4(0) : imageLoad(accumulationImage, pixel);
+    vec3 batchColor = vec3(0);
+
+    // МОНТЕ-КАРЛО. Для пикселя собираем пачку случайных путей. Состояние генератора зависит от пикселя и номера сэмпла.
+    for (int sampleIndex = 0; sampleIndex < samplesThisBatch; ++sampleIndex) {
+        // Разные пиксели и номера сэмплов получают начальные состояния для разных траекторий.
+        uint state = uint(pixel.x) * 1973u + uint(pixel.y) * 9277u
+                   + uint(sampleBase + sampleIndex) * 26699u + 1u;
+        // Случайно смещаем луч внутри пикселя. Усреднение таких лучей сглаживает края.
+        // Сэмплируем площадь пикселя. На границе объекта часть лучей попадёт в объект, часть — в фон, и средний цвет сгладит край.
+        float pixelX = 2.0 * (float(pixel.x) + randomFloat(state))
+                     / float(renderSize.x) - 1.0;
+        float pixelY = 2.0 * (float(pixel.y) + randomFloat(state))
+                     / float(renderSize.y) - 1.0;
+        Ray cameraRay;
+
+        // Ортография: старты лучей разные, направление общее. Перспектива: старт общий, направления разные.
+        // В ортографии изменяем начало луча, чтобы линии взгляда были параллельны и размер объекта не зависел от глубины.
+        if (projectionMode == 1) {
+            cameraRay.origin = cameraPosition
+                    + right * (pixelX * aspect * orthoHeight * 0.5)
+                    + up * (pixelY * orthoHeight * 0.5);
+            cameraRay.direction = forward;
+        } else {
+            // В перспективе все лучи исходят из одной точки. Меняем направление, чтобы дальние объекты занимали меньшую долю кадра.
+            cameraRay.origin = cameraPosition;
+            cameraRay.direction = normalize(forward
+                    + right * (pixelX * aspect * halfFov)
+                    + up * (pixelY * halfFov));
+        }
+        // Один вызов tracePath даёт один RGB-вклад в оценку цвета пикселя.
+        // Складываем линейные вклады, чтобы каждый сэмпл имел одинаковый вес при вычислении среднего.
+        batchColor += tracePath(cameraRay, state);
+    }
+
+    // Добавляем вклад пачки и её число сэмплов. Делим общую сумму на общий счётчик и выводим цвет.
+    // Обновляем и сумму, и число выборок. Это позволяет дополнять старый результат сэмплами из новых проходов.
+    vec4 total = vec4(previous.rgb + batchColor,
+                      previous.a + float(samplesThisBatch));
+    imageStore(accumulationImage, pixel, total);
+    // Каждый случайный путь даёт свою оценку цвета. Их среднее — оценка Монте‑Карло. Преобразование для экрана идёт после усреднения.
+    vec3 color = total.rgb / total.a;
+    color = vec3(displayChannel(color.r), displayChannel(color.g), displayChannel(color.b));
+    // Записываем готовый непрозрачный пиксель. Для следующего прохода используется отдельная линейная текстура накопления.
+    imageStore(outputImage, pixel, vec4(color, 1.0));
+}
